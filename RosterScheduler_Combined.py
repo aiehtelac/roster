@@ -167,10 +167,10 @@ ROSTER_CONFIGS = {
                     "slots": {"weekday":0,"saturday":0,"sunday":0,"ph":0}},
         },
         "call_points": {
-            "saturday":8,"ph":6,"sunday":6,"friday":4,"weekday":2,
+            "saturday":8,"ph":6,"sunday":6,"friday":4,"pre_ph":4,"weekday":2,
         },
         "r3_points": {
-            "saturday":8,"ph":6,"sunday":6,"friday":2,"weekday":1,
+            "saturday":8,"ph":6,"sunday":6,"friday":2,"pre_ph":2,"weekday":1,
         },
         "call_points_scale": 2,
         "soft_penalties": {"BLOCK":30,"REQUEST":30},
@@ -553,9 +553,12 @@ class RosterScheduler:
             else:                 self.weekdays.append(dc)
             if dt == "friday":    self.fridays.add(dc)
 
+        # Check the calendar day after, so the month's last day still counts
+        # when the PH falls on the 1st of next month.
         self.pre_phs = {
-            dc for i, dc in enumerate(self.dates[:-1])
-            if dc in self.weekdays and self._is_ph(self.dates[i+1])
+            dc for dc in self.dates
+            if dc in self.weekdays
+            and _ph_key(self._parse(dc) + timedelta(days=1)) in self.public_holidays
         }
         self._date_idx   = {dc: i for i, dc in enumerate(self.dates)}
         self._all_shifts = self._sc_names(
@@ -597,11 +600,21 @@ class RosterScheduler:
         dt = self._day_type(dc)
         if dt == "weekday" and dc in self.pre_phs and "pre_ph" in cfg["call_points"]:
             dt = "pre_ph"
-        if shift == self._hybrid_shift_name and "r3_points" in cfg:
-            return cfg["r3_points"].get(dt, cfg["r3_points"].get("weekday", 0))
         if shift in sc.get("half", {}).get("names", []):
             return cfg.get("ho6_points", 0)
-        return cfg["call_points"].get(dt, cfg["call_points"].get("weekday", 0))
+        if shift == self._hybrid_shift_name and "r3_points" in cfg:
+            table = cfg["r3_points"]
+        else:
+            table = cfg["call_points"]
+        pts = table.get(dt, table.get("weekday", 0))
+        if dt == "ph":
+            # A PH gets the higher of the PH rate and its usual day's rate,
+            # e.g. a Saturday PH keeps Saturday points if they are higher.
+            wd = self._parse(dc).weekday()
+            usual = ("saturday" if wd == 5 else "sunday" if wd == 6
+                     else "friday" if wd == 4 else "weekday")
+            pts = max(pts, table.get(usual, table.get("weekday", 0)))
+        return pts
 
     # ── WR slots for a date ───────────────────────────────────────────────────
 
