@@ -206,11 +206,9 @@ with tab_ph:
 
     ph_text = st.text_area(
         "Public holidays — one per line (D-Mon-YY). Edit to add or remove.",
-        value=st.session_state[ph_key],
         height=320,
-        key=ph_key + "_area",
+        key=ph_key,
     )
-    st.session_state[ph_key] = ph_text
 
     final_phs = [h.strip() for h in ph_text.splitlines() if h.strip()]
 

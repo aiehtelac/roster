@@ -173,6 +173,7 @@ ROSTER_CONFIGS = {
             "saturday":8,"ph":6,"sunday":6,"friday":2,"pre_ph":2,"weekday":1,
         },
         "call_points_scale": 2,
+        "spacing_window": 7,   # gaps shorter than this are penalised (see shift_spacing)
         "soft_penalties": {"BLOCK":30,"REQUEST":30},
         "hard_blocks":    ["POSTCALL","COURSE","SUBSPEC","CLINIC","AUTOBLOCK","WRBLOCK"],
         "leave_values":   ["LEAVE"],
@@ -196,7 +197,7 @@ ROSTER_CONFIGS = {
                 "include_types":    ["RP"],
                 "exclude_subtypes": [],
                 "exclude_tags":     [],
-                "metrics": {"pts":30,"wr_count":2,"sat_calls":0,"wr_target":10},
+                "metrics": {"pts":30,"wr_count":2,"sat_calls":0,"wr_target":10,"shift_spacing":5},
             },
         ],
         # StaffType as written in the sheet → the SR/RP/AC codes the rules use.
@@ -862,6 +863,25 @@ class RosterScheduler:
         model.Add(v == sum(sv[(s,d,sh)] for d in days for sh in shifts))
         return v
 
+    def _make_spacing_var(self, model, sv, s: int, label: str):
+        """Spacing cost for staff s, counting every shift (incl. WR/SB).
+
+        Charges 1 for every shift beyond the first in each rolling
+        `spacing_window`. Two shifts g days apart fall inside (window - g)
+        such windows, so the cost grades itself — with window 7 a 3-day gap
+        costs 4, a 4-day 3, a 5-day 2, a 6-day 1, and 7+ days is free.
+        """
+        win = self.cfg.get("spacing_window", 7)
+        day_worked = [sum(sv[(s,d,sh)] for sh in self._all_shifts) for d in self.dates]
+        excess = []
+        for i in range(len(self.dates) - win + 1):
+            ex = model.NewIntVar(0, win, f"ex_{label}_{i}")
+            model.Add(sum(day_worked[i:i+win]) - 1 <= ex)
+            excess.append(ex)
+        tot = model.NewIntVar(0, 1000, f"totex_{label}")
+        model.Add(tot == sum(excess))
+        return tot
+
     def _build_fairness_terms(self, model, vmap: dict, weights: dict, label: str) -> list:
         return [self._minmax_range(model, vl, up, f"{k}_{label}") * weights.get(k, 0)
                 for k, (vl, up) in vmap.items() if weights.get(k, 0) and vl]
@@ -1399,19 +1419,7 @@ class HORosterScheduler(RosterScheduler):
             model.Add(gw == sum(gw_bools))
             gw_v.append(gw)
 
-            # Spacing: charge 1 for every shift beyond the first in each rolling
-            # `spacing_window`. Two shifts g days apart fall inside (window - g)
-            # such windows, so the cost grades itself — with window 7 a 3-day gap
-            # costs 4, a 4-day 3, a 5-day 2, a 6-day 1, and 7+ days is free.
-            day_worked = [sum(sv[(s,d,sh)] for sh in all_sh) for d in self.dates]
-            excess = []
-            for i in range(len(self.dates) - spacing_win + 1):
-                ex = model.NewIntVar(0, spacing_win, f"ex{s}_{i}")
-                model.Add(sum(day_worked[i:i+spacing_win]) - 1 <= ex)
-                excess.append(ex)
-            tot_ex = model.NewIntVar(0, 1000, f"totex{s}")
-            model.Add(tot_ex == sum(excess))
-            gap_v.append(tot_ex)
+            gap_v.append(self._make_spacing_var(model, sv, s, f"ho{s}"))
 
             if cross_month_w and global_avg > 0:
                 prev = self.prev_month_data.get(name)
@@ -1575,11 +1583,14 @@ class REGRosterScheduler(RosterScheduler):
             w   = pool["metrics"]
             lbl = pool["label"].replace(" ","_")
 
-            pts_v, sat_v, wr_v = [], [], []
+            pts_v, sat_v, wr_v, gap_v = [], [], [], []
+            spacing_w = w.get("shift_spacing", 0)
 
             for s, staff in self.staff_data.iterrows():
                 if not self._in_pool(staff, pool): continue
 
+                if spacing_w:
+                    gap_v.append(self._make_spacing_var(model, sv, s, f"reg{pi}_{s}"))
                 tags, phantom = self._get_tags(staff)
                 raw  = self._make_pts_var(model, sv, s, pts_sh, f"reg{pi}_{s}")
                 fair = model.NewIntVar(0, 600, f"fpts_reg{pi}_{s}")
@@ -1595,6 +1606,12 @@ class REGRosterScheduler(RosterScheduler):
             terms.extend(pool_terms)
             print(f"REG {pool['label']}: {len(pts_v)} staff, "
                   f"{len(pool_terms)} active metrics")
+
+            # Spacing is summed, not min-max'd, so every gap is pushed outward.
+            if gap_v:
+                terms.append(sum(gap_v) * spacing_w)
+                print(f"  Spacing: {self.cfg.get('spacing_window', 7)}-day window, "
+                      f"weight {spacing_w}")
 
             # RP weekend-round target: soft, because WR slots are scarce
             w_tgt = w.get("wr_target", 0)
