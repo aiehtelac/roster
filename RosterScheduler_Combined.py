@@ -126,7 +126,7 @@ ROSTER_CONFIGS = {
         "soft_penalties": {"BLOCK":50,"REQUEST":50,"NEW":10},
         "hard_blocks":    ["POSTCALL","LEAVE","AUTOBLOCK"],
         "leave_values":   ["LEAVE"],
-        "limits":         {"wr_max":2,"sb_max":2},
+        "limits":         {"wr_max":2,"sb_max":2,"ho4_max_pct":60},
         "eligible_shifts_mode": "none",
         "new_block_days": 0,
         "new_phantom_points": 0,
@@ -141,7 +141,7 @@ ROSTER_CONFIGS = {
             "exclude_tags":     [],
             "metrics": {
                 "pts":30,"cross_month":15,"golden_wknds":5,"shift_spacing":5,
-                "wr_count":1,"sb_count":1,"full_calls":10,"sat_calls":0,
+                "wr_count":1,"sb_count":1,"ho6_count":3,"full_calls":10,"sat_calls":0,
             },
         }],
         "required_cols": ["Name","Team","Ward","SpecialReq"],
@@ -1338,13 +1338,21 @@ class MORosterScheduler(RosterScheduler):
 class HORosterScheduler(RosterScheduler):
 
     def _apply_staff_rules_impl(self, model, sv, N):
-        ho_sh = self._sc_names("main", "half")
-        wr_sh = self._sc_names("wr")
+        ho_sh   = self._sc_names("main", "half")
+        main_sh = self._sc_names("main")
+        wr_sh   = self._sc_names("wr")
+        ho4_pct = self.cfg["limits"].get("ho4_max_pct", 100)
 
         for s, staff in self.staff_data.iterrows():
             tags, _ = self._get_tags(staff)
             self._add_wr_limit(model, sv, s)
             self._add_sb_limit(model, sv, s)
+
+            # HO4 calls ≤ ho4_max_pct% of this HO's HO1–HO5 calls (overrides team prefs)
+            if ho4_pct < 100 and "HO4" in main_sh:
+                ho4   = sum(sv[(s,d,"HO4")] for d in self.dates)
+                calls = sum(sv[(s,d,sh)] for d in self.dates for sh in main_sh)
+                model.Add(100 * ho4 <= ho4_pct * calls)
 
             if "NEW" in tags:
                 # New HOs must cover ≥2 weekend slots in first 2 weeks
@@ -1387,7 +1395,7 @@ class HORosterScheduler(RosterScheduler):
             print(f"HO cross-month: global avg {global_avg:.2f} pts/month "
                   f"({len(self.prev_month_data)} staff records)")
 
-        pts_v, wr_v, sb_v, fc_v, gw_v, gap_v, dev_v = [], [], [], [], [], [], []
+        pts_v, wr_v, sb_v, ho6_v, fc_v, gw_v, gap_v, dev_v = [], [], [], [], [], [], [], []
 
         for s, staff in self.staff_data.iterrows():
             _, phantom = self._get_tags(staff)
@@ -1405,6 +1413,7 @@ class HORosterScheduler(RosterScheduler):
 
             wr_v.append(self._make_count_var(model, sv, s, self.dates, wr_sh, 5, f"wrcnt_ho{s}"))
             sb_v.append(self._make_count_var(model, sv, s, self.dates, sb_sh, 5, f"sbcnt_ho{s}"))
+            ho6_v.append(self._make_count_var(model, sv, s, self.dates, ho6, 20, f"ho6cnt_ho{s}"))
             fc_v.append(self._make_count_var(model, sv, s, self.dates,
                 self._call_count, 20, f"fccnt_ho{s}"))
 
@@ -1433,7 +1442,7 @@ class HORosterScheduler(RosterScheduler):
                     dev_v.append(dev)
 
         vmap  = {"pts":(pts_v,1000),"full_calls":(fc_v,20),"wr_count":(wr_v,5),"sb_count":(sb_v,5),
-                 "golden_wknds":(gw_v,len(gw_triplets)+1)}
+                 "ho6_count":(ho6_v,20),"golden_wknds":(gw_v,len(gw_triplets)+1)}
         terms = self._build_fairness_terms(model, vmap, w, "ho")
 
         # Spacing is summed, not min-max'd: we want every gap pushed outward,

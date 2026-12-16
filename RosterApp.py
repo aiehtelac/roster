@@ -335,13 +335,14 @@ with tab_cfg:
         "rp_wr_target":"Weekend WR rounds each RP should get (soft — see wr_target weight)",
         "ac_callpoints_min": "Minimum total call points for ACs (stored ×2, so 2 = 1.0)",
         "ac_callpoints_max": "Maximum total call points for ACs (stored ×2, so 3 = 1.5)",
+        "ho4_max_pct": "Max % of an HO's HO1–HO5 calls that can be HO4 (hard rule, beats team prefs). 100 disables",
     }
     lim      = cfg["limits"]
     lim_cols = st.columns(min(len(lim), 4))
     for i, (k, v) in enumerate(lim.items()):
         with lim_cols[i % len(lim_cols)]:
             lim[k] = st.number_input(
-                k, min_value=0, max_value=20, value=int(v),
+                k, min_value=0, max_value=100, value=int(v),
                 help=_LIM_HINTS.get(k),
                 key=f"lim_{roster_type}_{k}",
             )
@@ -376,6 +377,7 @@ with tab_cfg:
         "wr_count":      "Number of WR shifts",
         "wr_target":     "Penalty per weekend round an RP falls short of rp_wr_target. 0 disables",
         "sb_count":      "Number of SB shifts",
+        "ho6_count":     "Number of HO6 shifts — evens them out across HOs",
         "golden_wknds":  "Fri–Sat–Sun triplets completely free",
         "shift_spacing": "Spreads a person's calls apart: cost for 3-day gap 4, 5-day 2, "
                          "6-day 1, 7+ free. 0 disables",
