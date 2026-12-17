@@ -1355,15 +1355,12 @@ class HORosterScheduler(RosterScheduler):
                 model.Add(100 * ho4 <= ho4_pct * calls)
 
             if "NEW" in tags:
-                # New HOs must cover ≥2 weekend slots in the first 3 weekends
-                # (all dates up to and including the 3rd Sunday)
-                sundays = [i for i, d in enumerate(self.dates)
-                           if self._parse(d).weekday() == 6]
-                cutoff  = sundays[2] + 1 if len(sundays) >= 3 else len(self.dates)
-                wknd_sh = [sv[(s,d,sh)] for d in self.dates[:cutoff]
-                           if self._is_wknd(d) for sh in ho_sh + wr_sh]
+                # New HOs must cover ≥1 weekend slot in first 2 weeks
+                first_2w = self.dates[:min(14, len(self.dates))]
+                wknd_sh  = [sv[(s,d,sh)] for d in first_2w
+                            if self._is_wknd(d) for sh in ho_sh + wr_sh]
                 if wknd_sh:
-                    model.Add(sum(wknd_sh) >= 2)
+                    model.Add(sum(wknd_sh) >= 1)
 
         print("HO staff rules applied")
 
