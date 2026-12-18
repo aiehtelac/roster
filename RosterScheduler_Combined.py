@@ -17,7 +17,7 @@ Usage:
     df = s.solve_and_export()
 """
 
-import os, copy, shutil
+import os, re, copy, shutil
 from datetime import datetime, timedelta
 
 import pandas as pd
@@ -337,6 +337,25 @@ def parse_phantom_points(special_req, phantom_range=(1,10)) -> tuple[list, int]:
             if p:
                 tags.append(p)
     return tags, phantom
+
+
+def parse_special(special_req) -> dict | None:
+    """SPECIAL-WDx-WEx-WRx in SpecialReq → {"WD":x, "WE":y, "WR":z}, else None.
+    Parts may be left out (= 0). Raises ValueError on a malformed entry.
+    """
+    if not special_req or pd.isna(special_req):
+        return None
+    for p in str(special_req).upper().split(","):
+        p = p.strip()
+        if not p.startswith("SPECIAL"):
+            continue
+        if not re.fullmatch(r"SPECIAL(-(WD|WE|WR)\d+)*", p):
+            raise ValueError(f"bad SpecialReq entry '{p}' — expected e.g. SPECIAL-WD2-WE1-WR0")
+        counts = {"WD": 0, "WE": 0, "WR": 0}
+        for k, n in re.findall(r"(WD|WE|WR)(\d+)", p):
+            counts[k] = int(n)
+        return counts
+    return None
 
 
 def parse_eligible_shifts(raw: str, cicu_shift: str | None) -> set | None:
@@ -830,6 +849,47 @@ class RosterScheduler:
         if mx and sb_sh:
             model.Add(sum(sv[(s,d,sh)] for d in self.dates for sh in sb_sh) <= mx)
 
+    # ── SPECIAL staff (SpecialReq SPECIAL-WDx-WEx-WRx) ────────────────────────
+
+    def _special(self, staff) -> dict | None:
+        try:
+            return parse_special(staff.get("SpecialReq", ""))
+        except ValueError as e:
+            raise ValueError(f"{staff.get('Name', '?')}: {e}") from None
+
+    def _special_days(self) -> tuple[list, list]:
+        """(WD, WE) dates for SPECIAL counts: WD = Mon–Thu, WE = Fri/Sat/Sun/PH."""
+        we = [d for d in self.dates
+              if d in self.fridays or d in self.saturdays
+              or d in self.sundays or d in self.phs]
+        wd = [d for d in self.dates if d not in we]
+        return wd, we
+
+    def _add_special_counts(self, model, sv, s: int, counts: dict):
+        """Exact WD/WE call counts and WR count; SB blocked."""
+        wd, we = self._special_days()
+        calls  = self._call_count
+        wr_sh  = self._sc_names("wr")
+        model.Add(sum(sv[(s,d,sh)] for d in wd for sh in calls) == counts["WD"])
+        model.Add(sum(sv[(s,d,sh)] for d in we for sh in calls) == counts["WE"])
+        model.Add(sum(sv[(s,d,sh)] for d in self.dates for sh in wr_sh) == counts["WR"])
+        for d in self.dates:
+            self._block_shifts(model, sv, s, d, self._sc_names("sb"))
+
+    def _print_special(self, solver, sv):
+        """SPECIAL staff: target vs actual counts (they are outside fairness)."""
+        wd, we = self._special_days()
+        calls  = self._call_count
+        wr_sh  = self._sc_names("wr")
+        def n(s, days, shifts):
+            return sum(solver.Value(sv[(s,d,sh)]) for d in days for sh in shifts)
+        for s, staff in self.staff_data.iterrows():
+            c = self._special(staff)
+            if c:
+                print(f"  SPECIAL {staff.get('Name','?')}: "
+                      f"WD {n(s,wd,calls)}/{c['WD']}  WE {n(s,we,calls)}/{c['WE']}  "
+                      f"WR {n(s,self.dates,wr_sh)}/{c['WR']}")
+
     def _block_day(self, model, sv, s: int, d: str):
         for sh in self._all_shifts:
             model.Add(sv[(s, d, sh)] == 0)
@@ -923,6 +983,7 @@ class RosterScheduler:
         df = self._build_output(solver, sv)
         self._check_violations(solver, sv)
         self._display_statistics(df, solver, sv)
+        self._print_special(solver, sv)
 
         os.makedirs(self.output_dir, exist_ok=True)
         dt0  = self._parse(self.dates[0])
@@ -1208,6 +1269,18 @@ class MORosterScheduler(RosterScheduler):
         for s, staff in self.staff_data.iterrows():
             subspec = str(staff.get("Subspec","")).strip().upper()
             tags, _ = self._get_tags(staff)
+
+            if "NEW" in tags:
+                n = cfg.get("new_block_days", 10)
+                for d in self.dates[:min(n, len(self.dates))]:
+                    self._block_day(model, sv, s, d)
+
+            # SPECIAL: exact counts replace every role rule below
+            special = self._special(staff)
+            if special:
+                self._add_special_counts(model, sv, s, special)
+                continue
+
             self._add_wr_limit(model, sv, s)
             self._add_sb_limit(model, sv, s)
 
@@ -1241,11 +1314,6 @@ class MORosterScheduler(RosterScheduler):
                 if wknd_mo: model.Add(sum(wknd_mo) == 1)
                 if wkdy_mo: model.Add(sum(wkdy_mo) == 2)
 
-            if "NEW" in tags:
-                n = cfg.get("new_block_days", 10)
-                for d in self.dates[:min(n, len(self.dates))]:
-                    self._block_day(model, sv, s, d)
-
             if "VIKAS" in tags:
                 qs     = self._cicu_name
                 non_qs = [sh for sh in all_sh if sh != qs]
@@ -1270,7 +1338,7 @@ class MORosterScheduler(RosterScheduler):
         for s, staff in self.staff_data.iterrows():
             subspec = str(staff.get("Subspec","")).strip().upper()
             tags, phantom = self._get_tags(staff)
-            if subspec in excl_t or any(t in tags for t in excl_g):
+            if subspec in excl_t or any(t in tags for t in excl_g) or self._special(staff):
                 continue
 
             raw  = self._make_pts_var(model, sv, s, mo_sh, f"mo{s}")
@@ -1305,7 +1373,7 @@ class MORosterScheduler(RosterScheduler):
         for s, staff in self.staff_data.iterrows():
             subspec = str(staff.get("Subspec", "")).strip().upper()
             tags, _ = self._get_tags(staff)
-            if subspec in excl_t or any(t in tags for t in excl_g):
+            if subspec in excl_t or any(t in tags for t in excl_g) or self._special(staff):
                 special_n += 1
                 continue
             pts_v.append(sum(solver.Value(sv[(s, d, sh)]) * self._points_for(d, sh)
@@ -1345,8 +1413,12 @@ class HORosterScheduler(RosterScheduler):
 
         for s, staff in self.staff_data.iterrows():
             tags, _ = self._get_tags(staff)
-            self._add_wr_limit(model, sv, s)
-            self._add_sb_limit(model, sv, s)
+            special = self._special(staff)
+            if special:
+                self._add_special_counts(model, sv, s, special)
+            else:
+                self._add_wr_limit(model, sv, s)
+                self._add_sb_limit(model, sv, s)
 
             # HO4 calls ≤ ho4_max_pct% of this HO's HO1–HO5 calls (overrides team prefs)
             if ho4_pct < 100 and "HO4" in main_sh:
@@ -1354,7 +1426,7 @@ class HORosterScheduler(RosterScheduler):
                 calls = sum(sv[(s,d,sh)] for d in self.dates for sh in main_sh)
                 model.Add(100 * ho4 <= ho4_pct * calls)
 
-            if "NEW" in tags:
+            if "NEW" in tags and not special:
                 # New HOs must cover ≥1 weekend slot in first 2 weeks
                 first_2w = self.dates[:min(14, len(self.dates))]
                 wknd_sh  = [sv[(s,d,sh)] for d in first_2w
@@ -1398,6 +1470,10 @@ class HORosterScheduler(RosterScheduler):
         pts_v, wr_v, sb_v, ho6_v, fc_v, gw_v, gap_v, dev_v = [], [], [], [], [], [], [], []
 
         for s, staff in self.staff_data.iterrows():
+            if self._special(staff):
+                # Outside fairness; only keep their calls spaced out
+                gap_v.append(self._make_spacing_var(model, sv, s, f"ho{s}"))
+                continue
             _, phantom = self._get_tags(staff)
             name = str(staff.get("Name", "")).strip()
 
@@ -1467,7 +1543,9 @@ class HORosterScheduler(RosterScheduler):
         scale = self.cfg.get("call_points_scale", 2)
 
         pts_v, wr_v, sb_v = [], [], []
-        for s, _ in self.staff_data.iterrows():
+        for s, staff in self.staff_data.iterrows():
+            if self._special(staff):
+                continue
             pts_v.append(sum(solver.Value(sv[(s, d, sh)]) * self._points_for(d, sh)
                              for d in self.dates for sh in ho_sh) / scale)
             wr_v.append(sum(solver.Value(sv[(s, d, sh)])
@@ -1509,7 +1587,7 @@ class REGRosterScheduler(RosterScheduler):
         stype  = self._stype(staff)
         inc    = pool.get("include_types", [])
         excl_t = pool.get("exclude_subtypes", [])
-        if stype == "AC": return False
+        if stype == "AC" or self._special(staff): return False
         if inc and stype not in inc: return False
         if stype in excl_t: return False
         return True
@@ -1525,6 +1603,13 @@ class REGRosterScheduler(RosterScheduler):
         for s, staff in self.staff_data.iterrows():
             stype   = self._stype(staff)
             tags, _ = self._get_tags(staff)
+
+            # SPECIAL: exact counts replace every role rule below
+            special = self._special(staff)
+            if special:
+                self._add_special_counts(model, sv, s, special)
+                continue
+
             self._add_wr_limit(model, sv, s)
 
             if "CICU" in tags and qs:
